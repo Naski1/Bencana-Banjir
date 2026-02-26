@@ -1,0 +1,5 @@
+# placeholder for AI models
+# Add your trained models here:
+# - flood_prediction.onnx
+# - damage_analysis.onnx
+# - nlp_model/
