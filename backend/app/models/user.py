@@ -105,6 +105,11 @@ class User(Base):
         ForeignKey("disaster_zones.id", ondelete="SET NULL"),
         nullable=True
     )
+    assigned_shelter_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("shelters.id", ondelete="SET NULL"),
+        nullable=True
+    )
     
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(

@@ -74,6 +74,12 @@ class DisasterZone(Base):
     lat: Mapped[Optional[float]] = mapped_column(nullable=True)
     lng: Mapped[Optional[float]] = mapped_column(nullable=True)
     
+    # Impact radius in kilometers (set by petugas/admin)
+    impact_radius_km: Mapped[Optional[float]] = mapped_column(
+        nullable=True,
+        default=5.0
+    )  # default 5 km, valid range: 0.5 - 100 km
+    
     # Sensor and real-time data
     sensor_data: Mapped[Optional[dict]] = mapped_column(
         JSON,

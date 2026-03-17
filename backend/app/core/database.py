@@ -11,7 +11,6 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 
 from .config import settings
 
-
 # Naming convention for constraints (best practice)
 convention = {
     "ix": "ix_%(column_0_label)s",
@@ -107,6 +106,16 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 async def init_db():
     """Initialize database tables"""
+    # Import models here to prevent circular imports during app startup
+    from app.models.user import User
+    from app.models.report import Report
+    from app.models.shelter import Shelter
+    from app.models.zone import DisasterZone
+    from app.models.alert import Alert
+    from app.models.river import River
+    from app.models.field_report import FieldReport
+    from app.models.building_type import BuildingType
+    
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

@@ -35,6 +35,7 @@ class ZoneCreate(ZoneBase):
     center_lat: Optional[float] = None
     center_lng: Optional[float] = None
     sensor_data: Optional[Dict[str, Any]] = None
+    impact_radius_km: Optional[float] = Field(5.0, ge=0.5, le=100, description="Radius dampak dalam km")
 
 
 class ZoneUpdate(BaseModel):
@@ -44,6 +45,7 @@ class ZoneUpdate(BaseModel):
     risk_level: Optional[int] = Field(None, ge=1, le=5)
     sensor_data: Optional[Dict[str, Any]] = None
     is_active: Optional[bool] = None
+    impact_radius_km: Optional[float] = Field(None, ge=0.5, le=100, description="Radius dampak dalam km")
 
 
 class ZoneResponse(BaseModel):
@@ -60,6 +62,7 @@ class ZoneResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     river_id: Optional[int] = None
+    impact_radius_km: Optional[float] = 5.0
     
     class Config:
         from_attributes = True
@@ -77,6 +80,7 @@ class ZoneNearbyResponse(ZoneResponse):
     distance_km: float
     center_lat: Optional[float] = None
     center_lng: Optional[float] = None
+    impact_radius_km: Optional[float] = 5.0
 
 
 class RiskAssessment(BaseModel):

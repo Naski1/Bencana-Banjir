@@ -38,6 +38,7 @@ class FieldReport(Base):
     affected_people: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     road_accessible: Mapped[bool] = mapped_column(Boolean, default=True)
     needs_evacuation: Mapped[bool] = mapped_column(Boolean, default=False)
+    impact_radius_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)  # km, 0.5-100
     
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     photo_url: Mapped[Optional[str]] = mapped_column(String, nullable=True)

@@ -68,144 +68,15 @@ async def get_nearby_zones(
     is_sqlite = settings.database_url.startswith("sqlite")
     
     if is_sqlite:
-        # Bounding box fallback for SQLite
+        # Bounding box fallback for SQLite calculation needs
         lat_delta = radius / 111.0
         lng_delta = radius / 100.0
-        
-        query = select(DisasterZone).where(
-            DisasterZone.is_active == True,
-            DisasterZone.lat >= lat - lat_delta,
-            DisasterZone.lat <= lat + lat_delta,
-            DisasterZone.lng >= lng - lng_delta,
-            DisasterZone.lng <= lng + lng_delta
-        )
-        # Dummy distance_km
-        query = query.add_columns(func.abs(DisasterZone.lat - lat).label("distance_km"))
     else:
         # Convert radius from km to meters
         radius_meters = radius * 1000
         point = f"SRID=4326;POINT({lng} {lat})"
-        
-        # Build query
-        query = select(
-            DisasterZone,
-            (ST_Distance(
-                DisasterZone.geometry,
-                func.ST_GeogFromText(point)
-            ) / 1000).label("distance_km")
-        ).where(
-            DisasterZone.is_active == True,
-            ST_DWithin(
-                DisasterZone.geometry,
-                func.ST_GeogFromText(point),
-                radius_meters
-            )
-        )
-    
-    if disaster_type:
-        query = query.where(DisasterZone.disaster_type == disaster_type)
-    
-    if not is_sqlite:
-        query = query.order_by("distance_km")
-    
-    result = await db.execute(query)
-    rows = result.all()
-    
+
     zones = []
-    for zone, distance_km in rows:
-        zones.append(ZoneNearbyResponse(
-            id=zone.id,
-            name=zone.name,
-            description=zone.description,
-            disaster_type=zone.disaster_type,
-            risk_level=zone.risk_level,
-            is_active=zone.is_active,
-            sensor_data=zone.sensor_data,
-            ai_risk_score=zone.ai_risk_score,
-            ai_last_updated=zone.ai_last_updated,
-            created_at=zone.created_at,
-            updated_at=zone.updated_at,
-            distance_km=round(distance_km, 2) if distance_km is not None else 0.0,
-            center_lat=zone.lat,
-            center_lng=zone.lng,
-            river_id=zone.river_id
-        ))
-
-    # --- INTEGRATION: Fetch Real-time Field Reports as "Temporary Zones" ---
-    # Only fetch active reports (Pending/Verified) from last 24 hours
-    try:
-        from datetime import timedelta
-        cutoff_time = datetime.utcnow() - timedelta(hours=24)
-        
-        if is_sqlite:
-             # Bounding box for Reports
-            report_query = select(Report).where(
-                Report.status.in_([ReportStatus.PENDING, ReportStatus.VERIFIED]),
-                Report.created_at >= cutoff_time,
-                Report.latitude >= lat - lat_delta,
-                Report.latitude <= lat + lat_delta,
-                Report.longitude >= lng - lng_delta,
-                Report.longitude <= lng + lng_delta
-            )
-            report_query = report_query.add_columns(func.abs(Report.latitude - lat).label("distance_km"))
-        else:
-             # PostGIS for Reports
-            report_query = select(
-                Report,
-                (ST_Distance(Report.location, func.ST_GeogFromText(point)) / 1000).label("distance_km")
-            ).where(
-                Report.status.in_([ReportStatus.PENDING, ReportStatus.VERIFIED]),
-                Report.created_at >= cutoff_time,
-                ST_DWithin(Report.location, func.ST_GeogFromText(point), radius_meters)
-            )
-
-        if disaster_type:
-            report_query = report_query.where(Report.type == disaster_type)
-
-        report_result = await db.execute(report_query)
-        report_rows = report_result.all()
-
-        for report, distance_km in report_rows:
-            # Map Report -> Zone
-            # We use a high ID range for reports to avoid collision (e.g. 1,000,000+)
-            
-            # Determine Risk Level based on validation
-            risk = 3 # Default medium for pending
-            if report.status == ReportStatus.VERIFIED:
-                risk = 4 # High for verified
-            
-            # Use AI analysis if available
-            if report.ai_damage_analysis:
-                damage = report.ai_damage_analysis.get('damage_level', 'unknown')
-                if damage == 'severe': risk = 5
-                elif damage == 'moderate': risk = 4
-                elif damage == 'minor': risk = 3
-
-            zones.append(ZoneNearbyResponse(
-                id=1000000 + report.id, # Temporary ID offset
-                name=f"Laporan: {report.title}",
-                description=f"{report.description} (Sumber: Laporan Warga/Petugas)",
-                disaster_type=report.type,
-                risk_level=risk,
-                is_active=True,
-                sensor_data={
-                    "source": "field_report",
-                    "report_id": report.id,
-                    "reporter": str(report.user_id),
-                    "water_level_cm": report.ai_damage_analysis.get('water_level_cm') if report.ai_damage_analysis else None
-                },
-                ai_risk_score=report.ai_damage_analysis.get('confidence') if report.ai_damage_analysis else 0.0,
-                ai_last_updated=report.created_at, # Use report time
-                created_at=report.created_at,
-                updated_at=report.updated_at,
-                distance_km=round(distance_km, 2) if distance_km is not None else 0.0,
-                center_lat=report.latitude,
-                center_lng=report.longitude
-            ))
-            
-    except Exception as e:
-        print(f"Error fetching crowdsourced reports for zones: {e}")
-        pass
 
     # --- INTEGRATION: Field Reports (Petugas) ---
     try:
@@ -245,14 +116,31 @@ async def get_nearby_zones(
         field_rows = field_result.all()
         
         for rep, distance_km in field_rows:
+            # Fix SQLite distance metric
+            if is_sqlite and rep.lat and rep.lng:
+                distance_km = haversine_distance(lat, lng, rep.lat, rep.lng)
+                
             # Map severity to risk
             sev_map = {'minor': 2, 'moderate': 3, 'severe': 4, 'extreme': 5}
             risk = sev_map.get(rep.severity, 3)
             
+            # Translate disaster type to Indonesian
+            disaster_id_map = {
+                'flood': 'Banjir',
+                'landslide': 'Tanah Longsor',
+                'earthquake': 'Gempa Bumi',
+                'fire': 'Kebakaran',
+                'other': 'Lainnya'
+            }
+            disaster_name_id = disaster_id_map.get(rep.disaster_type.lower(), rep.disaster_type.upper())
+            
+            # Handle None description
+            clean_description = rep.description if rep.description else "Tidak ada deskripsi tambahan"
+            
             zones.append(ZoneNearbyResponse(
                 id=3000000 + rep.id,
-                name=f"DARURAT: {rep.disaster_type.upper()}",
-                description=f"{rep.description} (Laporan: {rep.location_name})",
+                name=f"DARURAT: {disaster_name_id.upper()}",
+                description=f"{clean_description} (Laporan: {rep.location_name})",
                 disaster_type=rep.disaster_type,
                 risk_level=risk,
                 is_active=True,
@@ -260,7 +148,9 @@ async def get_nearby_zones(
                     "source": "petugas_report",
                     "petugas_id": str(rep.petugas_id),
                     "water_level_cm": rep.water_level_cm,
-                    "affected_people": rep.affected_people
+                    "affected_people": rep.affected_people,
+                    "road_accessible": rep.road_accessible,
+                    "needs_evacuation": rep.needs_evacuation
                 },
                 ai_risk_score=0.95, # High confidence for officers
                 ai_last_updated=rep.created_at,
@@ -268,7 +158,8 @@ async def get_nearby_zones(
                 updated_at=rep.updated_at,
                 distance_km=round(distance_km, 2) if distance_km is not None else 0.0,
                 center_lat=rep.lat,
-                center_lng=rep.lng
+                center_lng=rep.lng,
+                impact_radius_km=rep.impact_radius_km or {'minor': 0.5, 'moderate': 1.0, 'severe': 2.5, 'extreme': 5.0}.get(rep.severity, 1.0)
             ))
     except Exception as e:
         print(f"Error fetching field officer reports: {e}")
@@ -440,6 +331,7 @@ async def create_zone(
         lat=fallback_lat,
         lng=fallback_lng,
         sensor_data=zone_data.sensor_data,
+        impact_radius_km=zone_data.impact_radius_km or 5.0,
         is_active=True,
         # Store metadata for crowdsourcing logic
         ai_risk_score=1.0 if current_user.role == "admin" else 0.8
@@ -553,3 +445,54 @@ async def update_zone_sensors(
     await db.refresh(zone)
     
     return zone
+
+
+@router.get("/check-proximity")
+async def check_proximity(
+    lat: float = Query(..., ge=-90, le=90, description="User latitude"),
+    lng: float = Query(..., ge=-180, le=180, description="User longitude"),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Check if user is within any active disaster zone's impact radius.
+    Returns list of zones the user is inside, with warning messages.
+    """
+    from app.core.config import settings
+    is_sqlite = settings.database_url.startswith("sqlite")
+    
+    warnings = []
+    
+    # Check active field reports
+    try:
+        from app.models.field_report import FieldReport
+        fr_query = select(FieldReport).where(FieldReport.status == "active")
+        fr_result = await db.execute(fr_query)
+        field_reports = fr_result.scalars().all()
+        
+        for fr in field_reports:
+            if not fr.lat or not fr.lng:
+                continue
+            
+            distance = haversine_distance(lat, lng, fr.lat, fr.lng)
+            # Use field report radius or default based on severity
+            severity_radius = {"minor": 0.5, "moderate": 1.0, "severe": 2.5, "extreme": 5.0}
+            radius = fr.impact_radius_km or severity_radius.get(fr.severity, 1.0)
+            
+            if distance <= radius:
+                warnings.append({
+                    "zone_id": None,
+                    "zone_name": f"Laporan Petugas: {fr.location_name}",
+                    "disaster_type": fr.disaster_type,
+                    "risk_level": 4 if fr.severity in ("severe", "extreme") else 3,
+                    "impact_radius_km": radius,
+                    "distance_km": round(distance, 2),
+                    "message": f"Anda berada dalam area terdampak {fr.disaster_type} di {fr.location_name}. Jarak: {distance:.1f} km dari lokasi bencana."
+                })
+    except Exception as e:
+        print(f"Error checking field report proximity: {e}")
+    
+    return {
+        "in_danger_zone": len(warnings) > 0,
+        "total_warnings": len(warnings),
+        "warnings": sorted(warnings, key=lambda x: x["distance_km"])
+    }

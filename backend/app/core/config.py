@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     bmkg_api_url: str = Field(default="https://data.bmkg.go.id")
     petabencana_api_url: str = Field(default="https://data.petabencana.id")
     regional_api_url: str = Field(default="https://www.emsifa.com/api-wilayah-indonesia/api")
+    gemini_api_key: Optional[str] = Field(default=None)
     
     # AI Models
     flood_model_path: str = Field(default="./ai-models/flood_prediction.onnx")
@@ -52,7 +53,7 @@ class Settings(BaseSettings):
     
     # CORS
     cors_origins: List[str] = Field(
-        default=["http://localhost:3000", "http://localhost:8080"]
+        default=["http://localhost:3000", "http://localhost:8080", "http://localhost:5173", "http://localhost:5174"]
     )
     
     @field_validator("cors_origins", mode="before")

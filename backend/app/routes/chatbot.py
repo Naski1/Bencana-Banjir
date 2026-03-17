@@ -8,12 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, desc
 
 from app.core.database import get_db
-from app.core.security import get_current_user_id
 from app.models.ai_summary import AISummary
+from app.models.shelter import Shelter
 from app.services.bmkg_service import fetch_latest_earthquake
+from app.services.ai_service import AIService
+from geopy.distance import geodesic
 
 
 class VoiceMessage(BaseModel):
@@ -27,6 +29,8 @@ router = APIRouter(prefix="/chatbot", tags=["Chatbot"])
 class ChatMessage(BaseModel):
     """Incoming chat message"""
     message: str = Field(..., min_length=1, max_length=2000)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
     context: Optional[Dict[str, Any]] = None
 
 
@@ -40,190 +44,270 @@ class ChatResponse(BaseModel):
     timestamp: datetime
 
 
-# Predefined intents and responses
-EMERGENCY_INTENTS = {
-    "banjir": {
-        "keywords": ["banjir", "air", "genangan", "terendam", "kebanjiran"],
-        "response": """🌊 **Panduan Keselamatan Banjir:**
-1. **Matikan listrik** jika air mulai masuk rumah
-2. **Evakuasi** ke tempat lebih tinggi jika air terus naik
-📞 BNPB: 117""",
-        "suggestions": ["Cari rute evakuasi", "Laporkan kondisi"]
+# ===== INTENT DEFINITIONS =====
+# Ordered by PRIORITY — specific action intents first, general topic intents last.
+# classify_intent checks these in order, so "lapor banjir" matches "lapor" (not "banjir").
+
+INTENT_LIST = [
+    # --- HIGH PRIORITY: User wants to DO something ---
+    {
+        "name": "lapor",
+        "keywords": ["lapor", "laporkan", "laporin", "report", "kirim laporan", "mau lapor"],
+        "response": (
+            "📝 PANDUAN MELAPOR BENCANA\n"
+            "\nUntuk melaporkan kejadian bencana, silakan:\n"
+            "1. Buka menu Laporan di aplikasi.\n"
+            "2. Pilih jenis bencana (banjir, longsor, dll).\n"
+            "3. Lampirkan foto kondisi terkini.\n"
+            "4. Kirim lokasi Anda agar petugas bisa merespons.\n"
+            "\n📞 Jika darurat, hubungi BNPB: 117 atau BPBD setempat."
+        ),
+        "suggestions": ["Info banjir", "Cari posko evakuasi"],
     },
-    "location_query": {
-        "keywords": ["kondisi", "situasi", "daerah", "wilayah", "gimana", "bagaimana", "update"],
-        "response": "Mohon maaf, saya tidak menemukan informasi ringkasan AI untuk lokasi tersebut. Apakah Anda ingin melaporkan kejadian?",
-        "suggestions": ["Laporkan kondisi", "Info banjir Jakarta"]
-    }
-}
+    {
+        "name": "shelter",
+        "keywords": ["posko", "shelter", "evakuasi", "mengungsi", "tempat aman", "pengungsian", "cari posko"],
+        "response": "",  # handled dynamically in chat_message
+        "suggestions": ["Info banjir", "Panduan keselamatan"],
+    },
+    {
+        "name": "mitigasi",
+        "keywords": ["panduan", "tips", "cara", "keselamatan", "mitigasi", "selamat", "apa yang harus"],
+        "response": (
+            "🛡️ PANDUAN KESELAMATAN BANJIR\n"
+            "\n1. Matikan aliran listrik segera jika air mulai masuk.\n"
+            "2. Pindah ke lantai atas atau tempat yang lebih tinggi.\n"
+            "3. Siapkan tas siaga berisi dokumen penting, obat, dan makanan.\n"
+            "4. Jangan menerobos genangan air yang deras.\n"
+            "5. Pantau informasi dari petugas dan media resmi.\n"
+            "\n📞 Kontak Darurat: BNPB 117 | PMI 021-7992325"
+        ),
+        "suggestions": ["Cari posko evakuasi", "Info banjir"],
+    },
+    {
+        "name": "kontak",
+        "keywords": ["kontak", "telepon", "hubungi", "nomor", "darurat", "hotline"],
+        "response": (
+            "📞 KONTAK DARURAT BENCANA\n"
+            "\n- BNPB: 117\n"
+            "- BPBD Jawa Timur: (031) 8292256\n"
+            "- PMI: 021-7992325\n"
+            "- SAR/Basarnas: 115\n"
+            "- Ambulans: 118 / 119\n"
+            "- PLN: 123\n"
+            "\nHubungi nomor di atas jika Anda dalam keadaan darurat."
+        ),
+        "suggestions": ["Info banjir", "Cari posko evakuasi"],
+    },
+    # --- MEDIUM PRIORITY: User asks about a topic ---
+    {
+        "name": "banjir",
+        "keywords": ["banjir", "genangan", "terendam", "kebanjiran", "info banjir"],
+        "response": "",  # handled dynamically in chat_message
+        "suggestions": ["Cari posko evakuasi", "Panduan keselamatan"],
+    },
+    {
+        "name": "gempa",
+        "keywords": ["gempa", "earthquake", "guncangan"],
+        "response": "",  # handled dynamically in chat_message
+        "suggestions": ["Panduan keselamatan", "Kontak darurat"],
+    },
+    {
+        "name": "location_query",
+        "keywords": ["kondisi", "situasi", "gimana", "bagaimana", "update", "status"],
+        "response": "Saya belum punya ringkasan untuk lokasi tersebut. Apakah ada kejadian yang ingin Anda laporkan?",
+        "suggestions": ["Lapor kondisi", "Info banjir"],
+    },
+    # --- LOW PRIORITY: Greeting ---
+    {
+        "name": "salam",
+        "keywords": ["halo", "hai", "hi", "hello", "selamat pagi", "selamat siang", "selamat sore", "selamat malam", "assalamualaikum"],
+        "response": (
+            "Halo! Saya asisten AI AquaSentinel. 😊\n"
+            "\nAda yang bisa saya bantu? Misalnya:\n"
+            '- "Info banjir hari ini"\n'
+            '- "Cari posko evakuasi"\n'
+            '- "Panduan keselamatan banjir"\n'
+            '- "Lapor banjir"'
+        ),
+        "suggestions": ["Info banjir", "Cari posko evakuasi", "Panduan keselamatan"],
+    },
+]
+
+# Build a dict for quick lookup by name
+INTENT_MAP = {i["name"]: i for i in INTENT_LIST}
 
 
 def classify_intent(message: str) -> tuple:
-    """Simple rule-based intent classification"""
+    """Priority-based intent classification.
+    
+    Checks intents in order of INTENT_LIST so that action intents
+    (lapor, shelter, mitigasi) are matched before generic topic intents
+    (banjir, gempa).  This prevents "lapor banjir" from matching "banjir".
+    """
     message_lower = message.lower()
-    
-    # Check for location query indicators FIRST
-    is_loc_q = any(k in message_lower for k in EMERGENCY_INTENTS["location_query"]["keywords"])
-    
-    for intent, data in EMERGENCY_INTENTS.items():
-        for keyword in data["keywords"]:
+
+    for intent_def in INTENT_LIST:
+        for keyword in intent_def["keywords"]:
             if keyword in message_lower:
-                return intent, 0.85
-    
-    if is_loc_q:
-        return "location_query", 0.70
-                
+                return intent_def["name"], 0.85
+
     return "general", 0.5
+
+
+def clean_location_name(text: str) -> str:
+    """Simplify technical location names for common users"""
+    if not text: return ""
+    # Simplify names like "KEDAUNG KALI ANGKE, CENGKARENG..." -> "Kedaung Kali Angke"
+    main_name = text.split(',')[0].strip()
+    return main_name.title()
 
 
 async def find_location_summary(db: AsyncSession, message: str) -> Optional[dict]:
     """Cari ringkasan AI berdasarkan nama lokasi yang disebutkan user"""
     message_lower = message.lower()
     
-    # 1. Fetch all summaries to check against message
-    # In a large DB, this should be optimized with FTS (Full Text Search) or ElasticSearch
-    # but for this scale, iterating is fine and allows flexible matching
     stmt = select(AISummary).order_by(desc(AISummary.updated_at))
     result = await db.execute(stmt)
     summaries = result.scalars().all()
     
     for s in summaries:
         search_candidates = []
-        if s.kelurahan: search_candidates.append(s.kelurahan)
-        if s.kecamatan: search_candidates.append(s.kecamatan)
-        if s.kota: search_candidates.append(s.kota)
-        
         if s.location_name:
-            parts = [p.strip() for p in s.location_name.split(",")]
+            parts = [p.strip().lower() for p in s.location_name.split(",")]
             search_candidates.extend(parts)
-            
-        for candidate in search_candidates:
-            if candidate and len(candidate) > 3 and candidate.lower() in message_lower:
-                return {
-                    "summary_text": s.summary_text,
-                    "risk_level": s.risk_level,
-                    "current_status": s.current_status,
-                    "recommendations": s.recommendations,
-                    "last_report_at": s.last_report_at
-                }
+            # Add segments to handle partial matches like "Kedaung"
+            for p in parts:
+                search_candidates.extend(p.split())
+        
+        if any(c in message_lower for c in search_candidates if len(c) > 3):
+            return {
+                "name": clean_location_name(s.location_name),
+                "summary": s.summary_text,
+                "status": s.current_status,
+                "risk": s.risk_level,
+                "address": f"Desa {s.kelurahan or '-'}, Kecamatan {s.kecamatan or '-'}, {s.kota or '-'}"
+            }
     return None
 
 
 @router.post("/message", response_model=ChatResponse)
 async def chat_message(
     chat: ChatMessage,
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Send a message to the disaster assistance chatbot.
     """
-    # 1. Cek apakah user menyebut lokasi yang sudah ada data petugas
+    # 1. Cek apakah user menyebut lokasi spesifik
     location_data = await find_location_summary(db, chat.message)
 
     if location_data:
-        # User menanyakan lokasi spesifik yang sudah ada datanya
-        summary_text = location_data["summary_text"]
-        risk_level = location_data["risk_level"]
-        # current_status = location_data.get("current_status", "waspada")
-        last_report = location_data.get("last_report_at", "")
-
-        # Tambahkan info waktu
-        time_info = ""
-        if last_report:
-            if isinstance(last_report, datetime):
-                last_report = last_report.strftime("%d %b %H:%M")
-            time_info = f"\n\n🕐 *Data terakhir diperbarui: {last_report}*"
-
-        # Tambahkan rekomendasi
-        recs = location_data.get("recommendations", [])
-        rec_text = ""
-        if recs:
-            rec_text = "\n\n💡 **Rekomendasi:**\n" + "\n".join(f"- {r}" for r in recs)
-
-        response_text = f"{summary_text}{time_info}{rec_text}"
-
-        suggestions = ["Cari posko evakuasi", "Panduan banjir", "Lihat semua ringkasan"]
-        if risk_level and risk_level >= 3:
-            suggestions.insert(0, "Cari rute evakuasi")
-
+        status_text = location_data["status"].upper() if location_data["status"] else "AMAN"
+        status_emoji = {"darurat": "🔴", "siaga": "🟠", "waspada": "🟡", "aman": "🟢"}
+        emoji = status_emoji.get(location_data["status"], "⚪")
+        
+        response_text = (
+            f"📢 LAPORAN INFORMASI BENCANA\n"
+            f"\n📍 Lokasi Terdampak"
+            f"\n- Daerah: {location_data['name']}"
+            f"\n- Alamat: {location_data['address']}"
+            f"\n"
+            f"\n⚠️ Status Bencana"
+            f"\n{emoji} {status_text}"
+            f"\n"
+            f"\n📊 Informasi Tambahan"
+            f"\n- Jenis Bencana: Banjir"
+            f"\n- Ringkasan: {location_data['summary']}"
+            f"\n"
+            f"\n🕒 Update Terakhir"
+            f"\nData diperbarui sesuai laporan lapangan terkini."
+        )
+        
         return ChatResponse(
             response=response_text,
             intent="location_report",
             confidence=0.95,
-            suggestions=suggestions,
+            suggestions=["Posko evakuasi terdekat", "Panduan keselamatan"],
             timestamp=datetime.utcnow(),
         )
 
-    # 2. Fallback ke intent classification standar
+    # 2. Intent classification standar
     intent, confidence = classify_intent(chat.message)
-    
-    if intent in EMERGENCY_INTENTS:
-        data = EMERGENCY_INTENTS[intent]
-        response_text = data["response"]
-        
-        # Enrich with real earthquake data if asking about gempa
-        if intent == "gempa":
-            try:
-                eq = await fetch_latest_earthquake()
-                if eq:
-                    response_text += (
-                        f"\n\n📊 **Data Gempa Terkini (BMKG):**\n"
-                        f"- Magnitude: M{eq.get('magnitude', '?')}\n"
-                        f"- Lokasi: {eq.get('wilayah', '?')}\n"
-                        f"- Waktu: {eq.get('tanggal', '?')} {eq.get('jam', '?')}\n"
-                        f"- Potensi: {eq.get('potensi', 'Tidak berpotensi tsunami')}"
-                    )
-            except Exception:
-                pass
+    intent_def = INTENT_MAP.get(intent)
 
-        # Enrich banjir intent with petugas data summary
-        if intent == "banjir":
-             # Fetch top risk summaries
-             stmt = select(AISummary).order_by(desc(AISummary.risk_level)).limit(3)
-             result = await db.execute(stmt)
-             top_summaries = result.scalars().all()
-             
-             if top_summaries:
-                response_text += "\n\n📋 **Data Terkini dari Petugas Lapangan:**"
-                for s in top_summaries:
-                    status_emoji = {"darurat": "🔴", "siaga": "🟠", "waspada": "🟡", "aman": "🟢"}
-                    # status is map 1..4, retrieve by risk_level or current_status
-                    # current_status string e.g. "waspada"
-                    emoji = status_emoji.get(s.current_status, "⚪")
-                    response_text += f"\n- {emoji} {s.location_name}: {s.current_status.upper()} (Risk {s.risk_level}/5)"
-                response_text += "\n\n💬 Tanyakan nama lokasi spesifik untuk detail lebih lanjut!"
-
+    # --- Intent with static response (lapor, mitigasi, kontak, salam, location_query) ---
+    static_intents = {"lapor", "mitigasi", "kontak", "salam", "location_query"}
+    if intent in static_intents and intent_def:
         return ChatResponse(
-            response=response_text,
+            response=intent_def["response"],
             intent=intent,
             confidence=confidence,
-            suggestions=data.get("suggestions", []),
+            suggestions=intent_def["suggestions"],
             timestamp=datetime.utcnow()
         )
     
-    # Default
+    # --- Integration with Gemini RAG ---
+    # Fetch active shelters
+    stmt = select(Shelter).where(Shelter.is_open == True)
+    result = await db.execute(stmt)
+    shelters = result.scalars().all()
+    
+    # Fetch top high-risk areas
+    stmt_risk = select(AISummary).order_by(desc(AISummary.risk_level)).limit(3)
+    res_risk = await db.execute(stmt_risk)
+    risks = res_risk.scalars().all()
+    
+    context_lines = []
+    
+    if chat.lat and chat.lng:
+        context_lines.append(f"[INFO PENGGUNA] Lokasi Pengguna: Latitude {chat.lat}, Longitude {chat.lng}.")
+        
+        # Sort shelters by distance
+        shelter_distances = []
+        for s in shelters:
+            if s.lat and s.lng:
+                dist_km = geodesic((chat.lat, chat.lng), (s.lat, s.lng)).km
+                shelter_distances.append((dist_km, s))
+        
+        shelter_distances.sort(key=lambda x: x[0])
+        nearest = shelter_distances[:3]
+        
+        if nearest:
+            context_lines.append("[INFO POSKO TERDEKAT]")
+            for dist, s in nearest:
+                available = s.capacity - (s.current_occupancy or 0)
+                context_lines.append(f"- Posko {s.name} ({s.address}). Jarak: {dist:.1f} km. Kapasitas sisa: {available}/{s.capacity} orang.")
+        else:
+            context_lines.append("[INFO POSKO] Tidak ada data posko terdekat yang aktif.")
+    else:
+        context_lines.append("[INFO PENGGUNA] Lokasi Pengguna tidak diketahui. Tidak dapat menghitung jarak ke posko.")
+        if shelters:
+            context_lines.append(f"[INFO POSKO] Tersedia {len(shelters)} posko aktif. Contoh: {shelters[0].name}.")
+            
+    if risks:
+        context_lines.append("[INFO STATUS BENCANA]")
+        for r in risks:
+            context_lines.append(f"- Wilayah {r.location_name}: Status {r.current_status}. Ringkasan: {r.summary_text}")
+    else:
+        context_lines.append("[INFO STATUS BENCANA] Saat ini tidak ada laporan bencana kritis.")
+
+    context_data = "\n".join(context_lines)
+    
+    ai_response = await AIService.generate_rag_response(chat.message, context_data)
+
     return ChatResponse(
-        response="""Halo! Saya asisten kesiapsiagaan bencana dengan **data real-time**. 🚨
-
-Saya bisa membantu dengan:
-- 🌊 Panduan saat **banjir** + status banjir terkini
-- 🏚️ Panduan saat **gempa** + data gempa dari BMKG
-- 🏃 Informasi **evakuasi** & posko terdekat
-- 📊 Tanyakan **kondisi lokasi** (misal: "kondisi Kampung Melayu")
-
-Ketik topik atau nama lokasi yang Anda butuhkan!""",
-        intent="general",
-        confidence=0.5,
-        suggestions=["Panduan banjir", "Info gempa terkini", "Kondisi Kampung Melayu", "Cari posko evakuasi"],
+        response=ai_response,
+        intent="general_rag",
+        confidence=0.9,
+        suggestions=["Info posko terdekat", "Panduan evakuasi"],
         timestamp=datetime.utcnow()
     )
 
 
 @router.post("/voice", response_model=ChatResponse)
 async def voice_message(
-    voice: VoiceMessage,
-    user_id: str = Depends(get_current_user_id)
+    voice: VoiceMessage
 ):
     """
     Send a voice message to the chatbot.

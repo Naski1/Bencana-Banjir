@@ -47,34 +47,11 @@ async def seed_database():
             else:
                 print(f"DEBUG: Zones found ({len(zones)}), skipping seed.")
             
-            # Seed Shelters
+            # Shelters: TIDAK di-seed otomatis.
+            # Data shelter hanya dari input petugas melalui dashboard.
             result = await db.execute(select(Shelter))
             shelters = result.scalars().all()
-            
-            if not shelters:
-                logger.info("Seeding Shelters...")
-                new_shelters = []
-                for s in SEED_SHELTERS:
-                    new_shelter = Shelter(
-                        name=s["name"],
-                        address=s["address"],
-                        lat=s["lat"],
-                        lng=s["lng"],
-                        capacity=s["capacity"],
-                        current_occupancy=s["current_occupancy"],
-                        type=s["type"],
-                        facilities=s["facilities"],
-                        contact=s["contact"],
-                        is_open=s["is_open"]
-                    )
-                    new_shelters.append(new_shelter)
-                    
-                db.add_all(new_shelters)
-                await db.commit()
-                print(f"DEBUG: Seeded {len(new_shelters)} shelters.")
-                logger.info(f"Seeded {len(new_shelters)} shelters.")
-            else:
-                print(f"DEBUG: Shelters found ({len(shelters)}), skipping seed.")
+            print(f"DEBUG: Shelters in DB: {len(shelters)} (dari input petugas).")
             
             # Seed Rivers
             result = await db.execute(select(River))

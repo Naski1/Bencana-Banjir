@@ -126,10 +126,6 @@ class AIService:
 
         # Upsert AI Summary
         # Check if exists
-        stmt = select(AISummary).where(AISummary.location_name == location_name)
-        result = await db.execute(stmt)
-        summary = result.scalar_one_or_none()
-        
         if not summary:
             summary = AISummary(location_name=location_name)
             db.add(summary)
@@ -151,3 +147,50 @@ class AIService:
         summary.updated_at = datetime.utcnow()
 
         await db.commit()
+
+    @staticmethod
+    async def generate_rag_response(user_message: str, context_data: str) -> str:
+        """
+        Generate a response using Google Gemini LLM based on provided context.
+        """
+        import os
+        import google.generativeai as genai
+        
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            return "Sistem AI tidak terkonfigurasi. Silakan laporkan ini ke admin (GEMINI_API_KEY missing)."
+            
+        genai.configure(api_key=api_key)
+        
+        # We use gemini-1.5-flash as it's typically faster for chat applications
+        model = genai.GenerativeModel('gemini-1.5-flash')
+        
+        prompt = f"""
+Anda adalah AquaSentinel AI, asisten siaga bencana banjir yang informatif, ramah, dan cepat tanggap.
+Tugas Anda adalah memandu pengguna mencari jalur evakuasi, posko, dan memberikan informasi status banjir terkini.
+
+Berikut adalah KONTEKS DATA REAL-TIME saat ini yang valid:
+---
+{context_data}
+---
+
+PERTANYAAN PENGGUNA:
+"{user_message}"
+
+INSTRUKSI JAWABAN:
+1. Jawablah langsung pertanyaan pengguna berdasarkan KONTEKS DATA di atas.
+2. Jika pengguna mencari posko evakuasi/mengungsi, sebutkan nama posko terdekat dari data yang ada, jaraknya, dan sisa kapasitas.
+3. Berikan rute atau petunjuk arah sederhana jika tersedia dalam data.
+4. Jika tidak ada posko atau laporan di dekat pengguna, sampaikan bahwa situasi saat ini terpantau aman, namun tetap waspada.
+5. Gunakan bahasa Indonesia yang baik, sopan, dan jelas serta tambahkan emoji yang relevan.
+6. JANGAN mengarang nama posko atau data lokasi yang tidak ada di KONTEKS DATA.
+
+Jawaban:
+"""
+        try:
+            response = model.generate_content(prompt)
+            return response.text.strip()
+        except Exception as e:
+            print(f"❌ Gemini AI Error: {e}")
+            return "Maaf, saya sedang mengalami kendala saat memproses jawaban (AI Error). Silakan hubungi nomor darurat 117 jika butuh bantuan cepat."
+

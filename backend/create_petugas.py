@@ -7,6 +7,13 @@ sys.path.append(os.getcwd())
 
 from app.core.database import async_session_maker, init_db
 from app.models.user import User
+from app.models.zone import DisasterZone
+from app.models.river import River
+from app.models.report import Report
+from app.models.alert import Alert
+from app.models.shelter import Shelter
+from app.models.field_report import FieldReport
+from app.models.ai_summary import AISummary
 from app.core.security import get_password_hash
 from sqlalchemy import select
 

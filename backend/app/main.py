@@ -39,6 +39,7 @@ from app.routes import (
     ai_summaries_router,
     river_router
 )
+from app.routes.building_type import router as building_types_router
 
 
 @asynccontextmanager
@@ -78,12 +79,15 @@ app = FastAPI(
 # CORS Middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+@app.get("/api/v1/ping-test")
+def ping_test():
+    return {"status": "ok", "message": "Main is reloading!"}
 
 # Global exception handler
 @app.exception_handler(Exception)
@@ -125,7 +129,7 @@ app.include_router(floods_router, prefix=API_PREFIX)
 app.include_router(petugas_router, prefix=API_PREFIX)
 app.include_router(ai_summaries_router, prefix=API_PREFIX)
 app.include_router(river_router, prefix=f"{API_PREFIX}/rivers", tags=["Rivers"])
-
+app.include_router(building_types_router, prefix=API_PREFIX)
 
 # Health check endpoint
 @app.get("/health", tags=["System"])

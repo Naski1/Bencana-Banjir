@@ -69,6 +69,7 @@ class UserUpdate(BaseModel):
     full_name: Optional[str] = Field(None, max_length=255)
     role: Optional[str] = Field(None, pattern="^(user|petugas|admin)$")
     assigned_zone_id: Optional[int] = None
+    assigned_shelter_id: Optional[int] = None
     
     # Optional Regional update
     province_id: Optional[str] = None
@@ -78,6 +79,42 @@ class UserUpdate(BaseModel):
     
     emergency_contact: Optional[EmergencyContact] = None
     device_token: Optional[str] = None
+
+
+class UserAdminUpdate(BaseModel):
+    """Schema for admin updating any user profile"""
+    phone: Optional[str] = Field(None, min_length=10, max_length=20)
+    email: Optional[EmailStr] = None
+    full_name: Optional[str] = Field(None, max_length=255)
+    role: Optional[str] = Field(None, pattern="^(user|petugas|admin)$")
+    password: Optional[str] = Field(None, min_length=8)
+    is_active: Optional[bool] = None
+    assigned_zone_id: Optional[int] = None
+    assigned_shelter_id: Optional[int] = None
+    
+    # Optional Regional update
+    province_id: Optional[str] = None
+    regency_id: Optional[str] = None
+    district_id: Optional[str] = None
+    village_id: Optional[str] = None
+    
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v):
+        if v is None: return v
+        # Indonesian phone format: +62xxx or 08xxx
+        pattern = r'^(\+62|62|0)[0-9]{9,13}$'
+        if not re.match(pattern, v.replace(" ", "").replace("-", "")):
+            raise ValueError("Format nomor telepon tidak valid")
+        return v.replace(" ", "").replace("-", "")
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v):
+        if v is None: return v
+        if len(v) < 8:
+            raise ValueError("Password minimal 8 karakter")
+        return v
 
 
 class UserLocationUpdate(BaseModel):
@@ -102,6 +139,7 @@ class UserResponse(BaseModel):
     full_address: Optional[str] = None
     
     assigned_zone_id: Optional[int] = None
+    assigned_shelter_id: Optional[int] = None
     is_active: bool
     emergency_contact: Optional[Dict[str, Any]] = None
     created_at: datetime
